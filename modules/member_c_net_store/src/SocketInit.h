@@ -48,13 +48,28 @@ inline bool ensureSocketRuntime() {
 #endif
 }
 
-inline void closeRawSocket(intptr_t sock) {
+/**
+ * @brief 仅关闭 socket 的读写方向而不释放句柄
+ *
+ * 用于跨线程唤醒阻塞在 recv/send 上的工作线程：句柄的最终 close 始终由
+ * 持有该连接的线程执行，避免多个线程重复 close 同一句柄（句柄被复用后
+ * 可能误关新连接）。
+ */
+inline void shutdownRawSocket(intptr_t sock) {
     if (sock < 0) return;
 #ifdef _WIN32
     ::shutdown(static_cast<SOCKET>(sock), SD_BOTH);
-    ::closesocket(static_cast<SOCKET>(sock));
 #else
     ::shutdown(static_cast<int>(sock), SHUT_RDWR);
+#endif
+}
+
+inline void closeRawSocket(intptr_t sock) {
+    if (sock < 0) return;
+    shutdownRawSocket(sock);
+#ifdef _WIN32
+    ::closesocket(static_cast<SOCKET>(sock));
+#else
     ::close(static_cast<int>(sock));
 #endif
 }

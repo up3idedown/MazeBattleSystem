@@ -186,14 +186,23 @@ void GameServer::stop() {
         closeSocketSafe(ls);
     }
 
+    // 对所有已接入连接（包含尚未 LOGIN 的连接）执行 shutdown，唤醒阻塞的 recv/send。
+    // 这里不能直接 close：客户端 socket 的句柄归各工作线程所有，由工作线程退出时
+    // 统一关闭，否则 stop() 与工作线程可能重复 close 同一句柄，句柄被复用后会误关新连接。
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        for (intptr_t s : clientSocks_) {
+            net_detail::shutdownRawSocket(s);
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(roomMutex_);
         for (int i = 0; i < 2; ++i) {
             if (slots_[i].sock >= 0) {
-                closeSocketSafe(slots_[i].sock);
                 slots_[i].sock = -1;
-                slots_[i].connected = false;
             }
+            slots_[i].connected = false;
         }
     }
 
@@ -215,6 +224,16 @@ void GameServer::stop() {
         if (w.thread.joinable()) {
             w.thread.join();
         }
+    }
+
+    // 所有工作线程均已退出，清空连接登记并重置房间，便于同一对象再次 start()
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        clientSocks_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(roomMutex_);
+        resetRoomLocked();
     }
 }
 
@@ -265,6 +284,10 @@ void GameServer::acceptLoop() {
         reapFinishedWorkers();
 
         const intptr_t cs = static_cast<intptr_t>(clientSock);
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            clientSocks_.insert(cs);
+        }
         auto doneFlag = std::make_shared<std::atomic<bool>>(false);
         std::lock_guard<std::mutex> lock(workersMutex_);
         workerThreads_.push_back(WorkerEntry{
@@ -280,7 +303,7 @@ void GameServer::monitorLoop() {
         if (!running_.load()) break;
 
         std::vector<std::pair<intptr_t, Message>> toSend;
-        std::vector<intptr_t> toClose;
+        std::vector<intptr_t> toShutdown;
         const auto now = std::chrono::steady_clock::now();
 
         {
@@ -300,7 +323,7 @@ void GameServer::monitorLoop() {
                         slot.connected = false;
                         slot.disconnectTime = now;
                         if (oldSock >= 0) {
-                            toClose.push_back(oldSock);
+                            toShutdown.push_back(oldSock);
                         }
                         const int otherIdx = 1 - i;
                         if (slots_[otherIdx].connected && slots_[otherIdx].sock >= 0) {
@@ -337,10 +360,16 @@ void GameServer::monitorLoop() {
                     }
                 }
             }
+
+            // 两名玩家均已离开时（包括 Racing 阶段双方同时异常断线），统一回到 Waiting。
+            // 若停留在 Racing，之后新登录的玩家永远等不到 START，房间会卡死到重启服务端。
+            if (!slots_[0].occupied && !slots_[1].occupied) {
+                resetRoomLocked();
+            }
         }
 
-        for (intptr_t s : toClose) {
-            closeSocketSafe(s);
+        for (intptr_t s : toShutdown) {
+            net_detail::shutdownRawSocket(s);
         }
         for (const auto& item : toSend) {
             sendMessageToSock(item.first, item.second);
@@ -406,6 +435,13 @@ void GameServer::handleClient(intptr_t clientSock, std::shared_ptr<std::atomic<b
     }
 
     handleDisconnect(clientSock, boundPlayerId, voluntaryQuit);
+
+    // 先从连接登记表移除再 close：stop() 在登记表锁内 shutdown，二者不会对同一句柄
+    // 产生重复 close，也不会把已复用的句柄误当成旧连接。
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        clientSocks_.erase(clientSock);
+    }
     closeSocketSafe(clientSock);
 }
 
@@ -429,42 +465,59 @@ void GameServer::processMessage(intptr_t clientSock, int& boundPlayerId, const M
                 toSend.emplace_back(clientSock, Message{"ERROR", {"昵称不能为空"}});
             } else if (boundPlayerId != 0) {
                 toSend.emplace_back(clientSock, Message{"ERROR", {"当前连接已登录"}});
+            } else if (roomState_ == RoomState::Racing &&
+                       (slots_[0].occupied || slots_[1].occupied)) {
+                // 比赛进行中不允许新玩家顶替空位，避免加入一个永远不会收到 START 的半局
+                toSend.emplace_back(clientSock, Message{"ERROR", {"竞速进行中，无法加入房间"}});
             } else {
                 const std::string& playerName = msg.fields[0];
 
-                // 若上一局已结束，允许无缝开启下一局：
-                // - 无人在线时完全重置房间
-                // - 仍有一人在线时，将房间切回 Waiting 并重置在线玩家本局状态，等待双方重新 MAP_REQ
-                if (roomState_ == RoomState::Finished) {
-                    if (!slots_[0].connected && !slots_[1].connected) {
-                        resetRoomLocked();
-                    } else {
-                        roomState_ = RoomState::Waiting;
-                        winnerId_ = 0;
-                        for (int i = 0; i < 2; ++i) {
-                            if (slots_[i].connected) {
-                                slots_[i].mapReady = false;
-                                slots_[i].steps = 0;
-                                slots_[i].finishTime = -1.0;
-                                slots_[i].row = map_.start().row;
-                                slots_[i].col = map_.start().col;
-                            } else {
-                                slots_[i].occupied = false;
-                            }
-                        }
-                    }
-                }
-
-                // 检查昵称是否已在线占用
+                // 先做只读校验：昵称是否已在线占用、Finished 房间是否仍满员。
+                // 全部校验通过后才修改房间，避免失败的 LOGIN 把现有玩家状态重置。
                 bool dupOnline = false;
                 for (int i = 0; i < 2; ++i) {
                     if (slots_[i].occupied && slots_[i].connected && slots_[i].name == playerName) {
                         dupOnline = true;
                     }
                 }
+                const bool finishedRoomFull =
+                    roomState_ == RoomState::Finished &&
+                    slots_[0].connected && slots_[1].connected;
+
                 if (dupOnline) {
                     toSend.emplace_back(clientSock, Message{"ERROR", {"昵称已在线，请更换昵称"}});
+                } else if (finishedRoomFull) {
+                    toSend.emplace_back(clientSock, Message{"ERROR", {"房间已满（最多 2 人）"}});
                 } else {
+                    // 若上一局已结束，允许无缝开启下一局：
+                    // - 无人在线时完全重置房间
+                    // - 仍有一人在线时，将房间切回 Waiting 并重置在线玩家本局状态，等待双方重新 MAP_REQ
+                    if (roomState_ == RoomState::Finished) {
+                        if (!slots_[0].connected && !slots_[1].connected) {
+                            resetRoomLocked();
+                        } else {
+                            roomState_ = RoomState::Waiting;
+                            winnerId_ = 0;
+                            for (int i = 0; i < 2; ++i) {
+                                if (slots_[i].connected) {
+                                    slots_[i].mapReady = false;
+                                    slots_[i].steps = 0;
+                                    slots_[i].finishTime = -1.0;
+                                    slots_[i].row = map_.start().row;
+                                    slots_[i].col = map_.start().col;
+                                } else {
+                                    slots_[i].occupied = false;
+                                    slots_[i].sock = -1;
+                                    slots_[i].connected = false;
+                                }
+                            }
+                        }
+                    } else if (roomState_ == RoomState::Racing) {
+                        // 两名玩家都已离开时才会走到这里（正常由 monitorLoop 复位），
+                        // 再做一次兜底复位，确保后续 MAP_REQ 能正常触发 START。
+                        resetRoomLocked();
+                    }
+
                     int freeIdx = -1;
                     for (int i = 0; i < 2; ++i) {
                         if (!slots_[i].occupied) {
