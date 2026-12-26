@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -111,6 +112,8 @@ struct ClientInbox {
  *   2. RecordStore 顺序表持久化写入、重启重读与 Top 10 排序
  *   3. GameServer + 双 NetClient 端到端联调：登录/重名拦截/下发地图/START/坐标同步/并发 FINISH 权威判胜
  *   4. 加分项验证：心跳 PING/PONG 与 竞速中意外断线后 RECONNECT 无缝恢复会话
+ *   5. 竞速房间状态机回归：禁止中途补位，双方离场后自动复位可重新开局
+ *   6. 优雅停机回归：未登录连接存在时 stop() 不挂起，stop() 后可重新 start()
  */
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
@@ -344,6 +347,114 @@ int main(int argc, char* argv[]) {
         ghost2.disconnect();
         fresh.disconnect();
         srv.stop();
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. 竞速房间状态机回归：禁止中途补位；双方离场后恢复 Waiting 可重新开局
+    // -------------------------------------------------------------------------
+    printBanner("6. 竞速房间中途补位拦截与空房间复位测试");
+    {
+        GameServer srv;
+        srv.setTimeouts(10, 1);  // 心跳超时 10 秒、断线宽限 1 秒，避免干扰本用例
+        std::string err;
+        CHECK_TRUE(srv.start(0, baseDir + "maps/level_1_20x20.txt", err), "测试服务端启动失败");
+        const uint16_t p = srv.boundPort();
+
+        NetClient a, b;
+        ClientInbox ia, ib;
+        a.setMessageCallback([&](const Message& m) { ia.push(m); });
+        b.setMessageCallback([&](const Message& m) { ib.push(m); });
+        CHECK_TRUE(a.connectTo("127.0.0.1", p, err) && b.connectTo("127.0.0.1", p, err),
+                   "A/B 连接失败");
+        a.send(Message{"LOGIN", {"A"}});
+        b.send(Message{"LOGIN", {"B"}});
+        Message m;
+        CHECK_TRUE(ia.waitForType("LOGIN_OK", m) && ib.waitForType("LOGIN_OK", m), "A/B 登录失败");
+        a.send(Message{"MAP_REQ", {}});
+        b.send(Message{"MAP_REQ", {}});
+        CHECK_TRUE(ia.waitForType("START", m) && ib.waitForType("START", m), "A/B 未开赛");
+
+        // A 主动退出后留下一个空槽位，竞速未结束，此时新玩家不允许补位
+        a.send(Message{"QUIT", {"1"}});
+        a.disconnect();
+        CHECK_TRUE(ib.waitForType("QUIT", m) && m.fields.size() >= 2 && m.fields[1] == "LEFT",
+                   "B 未收到 A 主动退出通知，无法确认槽位已空闲");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        NetClient cMid;
+        ClientInbox icMid;
+        cMid.setMessageCallback([&](const Message& msg) { icMid.push(msg); });
+        CHECK_TRUE(cMid.connectTo("127.0.0.1", p, err), "补位客户端连接失败");
+        cMid.send(Message{"LOGIN", {"MidJoin"}});
+        CHECK_TRUE(icMid.waitForType("ERROR", m) &&
+                       m.fields[0] == "竞速进行中，无法加入房间",
+                   "竞速进行中应拒绝新玩家补位");
+        std::cout << "[PASS] 竞速中空槽位拒绝补位通过: " << m.fields[0] << "\n";
+        cMid.disconnect();
+
+        // B 也异常断线：宽限期后两名玩家均离场，房间必须恢复 Waiting，可重新开局
+        b.disconnect();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+
+        NetClient d, e;
+        ClientInbox id, ie;
+        d.setMessageCallback([&](const Message& msg) { id.push(msg); });
+        e.setMessageCallback([&](const Message& msg) { ie.push(msg); });
+        CHECK_TRUE(d.connectTo("127.0.0.1", p, err) && e.connectTo("127.0.0.1", p, err),
+                   "D/E 连接失败");
+        d.send(Message{"LOGIN", {"D"}});
+        e.send(Message{"LOGIN", {"E"}});
+        CHECK_TRUE(id.waitForType("LOGIN_OK", m) && ie.waitForType("LOGIN_OK", m),
+                   "空竞速房间未复位，D/E 登录失败");
+        d.send(Message{"MAP_REQ", {}});
+        e.send(Message{"MAP_REQ", {}});
+        CHECK_TRUE(id.waitForType("START", m) && ie.waitForType("START", m),
+                   "空竞速房间复位后新对局未能收到 START");
+        std::cout << "[PASS] 双方离场后房间自动复位并成功开启新对局\n";
+
+        d.disconnect();
+        e.disconnect();
+        srv.stop();
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. 服务端优雅停机回归：存在未登录的裸 TCP 连接时 stop() 也必须返回
+    // -------------------------------------------------------------------------
+    printBanner("7. 未登录连接下的服务端优雅停机测试");
+    {
+        GameServer srv;
+        std::string err;
+        CHECK_TRUE(srv.start(0, baseDir + "maps/level_1_20x20.txt", err), "测试服务端启动失败");
+        const uint16_t p = srv.boundPort();
+
+        NetClient ghost;
+        ClientInbox ig;
+        ghost.setMessageCallback([&](const Message& msg) { ig.push(msg); });
+        CHECK_TRUE(ghost.connectTo("127.0.0.1", p, err), "裸连接失败");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));  // 等待服务端 accept 并阻塞 recv
+
+        std::atomic<bool> stopReturned{false};
+        std::thread watchdog([&]() {
+            for (int i = 0; i < 100 && !stopReturned.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!stopReturned.load()) {
+                std::cerr << "[FAIL] 存在未登录连接时 server.stop() 超过 5 秒仍未返回" << std::endl;
+                std::_Exit(1);
+            }
+        });
+
+        srv.stop();
+        stopReturned.store(true);
+        watchdog.join();
+        CHECK_TRUE(!srv.isRunning(), "stop() 返回后服务端仍处于运行状态");
+        std::cout << "[PASS] 未登录连接存在时 stop() 正常返回，工作线程全部回收\n";
+
+        // stop() 后同一对象应可再次启动（验证线程与连接登记均已清理）
+        CHECK_TRUE(srv.start(0, baseDir + "maps/level_1_20x20.txt", err),
+                   "stop() 后重新 start() 失败: " + err);
+        srv.stop();
+        ghost.disconnect();
     }
 
     std::cout << "\n全部成员 C 网络通信、断线重连与成绩存储测试通过！\n";

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "algo/MazeMap.h"
@@ -114,6 +115,10 @@ private:
     std::thread monitorThread_;
     std::mutex workersMutex_;
     std::vector<WorkerEntry> workerThreads_;
+
+    /// 全部已接入连接的 socket 登记表（包含尚未 LOGIN 的连接），供 stop() 统一 shutdown
+    std::mutex clientsMutex_;
+    std::unordered_set<intptr_t> clientSocks_;
 };
 
 }  // namespace maze
