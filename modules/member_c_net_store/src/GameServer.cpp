@@ -186,9 +186,14 @@ void GameServer::stop() {
         closeSocketSafe(ls);
     }
 
-    // 对所有已接入连接（包含尚未 LOGIN 的连接）执行 shutdown，唤醒阻塞的 recv/send。
-    // 这里不能直接 close：客户端 socket 的句柄归各工作线程所有，由工作线程退出时
-    // 统一关闭，否则 stop() 与工作线程可能重复 close 同一句柄，句柄被复用后会误关新连接。
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
+    listenSock_.store(-1);
+
+    // 确保 acceptThread_ 已完全退出（不再有新连接写入 clientSocks_）后，
+    // 再对所有已接入连接（含尚未 LOGIN 的连接）执行 shutdown，避免极端时序下漏唤醒。
+    // 这里不能直接 close：客户端 socket 句柄归各工作线程所有，由工作线程退出时独占关闭。
     {
         std::lock_guard<std::mutex> lock(clientsMutex_);
         for (intptr_t s : clientSocks_) {
@@ -205,11 +210,6 @@ void GameServer::stop() {
             slots_[i].connected = false;
         }
     }
-
-    if (acceptThread_.joinable()) {
-        acceptThread_.join();
-    }
-    listenSock_.store(-1);
 
     if (monitorThread_.joinable()) {
         monitorThread_.join();
